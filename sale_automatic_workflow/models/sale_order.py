@@ -37,6 +37,25 @@ class SaleOrder(models.Model):
                 for line in order.order_line
             )
 
+    def _get_sale_workflow_copy_mode(self):
+        return (
+            self.env["ir.config_parameter"]
+            .sudo()
+            .get_param("sale_automatic_workflow.sale_workflow_copy_mode", "no_copy")
+        )
+
+    def copy_data(self, default=None):
+        vals_list = super().copy_data(default=default)
+        # ``workflow_process_id`` has ``copy=False`` by default.
+        # When the global ``sale_workflow_copy_mode`` setting is "copy"
+        #   -> propagate the origin workflow on duplication
+        #   (this also covers sale order splits, which go through ``copy``).
+        mode = self._get_sale_workflow_copy_mode()
+        if mode == "copy":
+            for order, vals in zip(self, vals_list, strict=False):
+                vals.setdefault("workflow_process_id", order.workflow_process_id.id)
+        return vals_list
+
     def _prepare_invoice(self):
         invoice_vals = super()._prepare_invoice()
         workflow = self.workflow_process_id
@@ -66,13 +85,23 @@ class SaleOrder(models.Model):
         if self.workflow_process_id.team_id:
             self.team_id = self.workflow_process_id.team_id.id
 
+    def _get_service_lines_to_mark_as_delivered(self):
+        """Return the service lines to mark as delivered before invoicing.
+
+        By default, all manual service lines that are not delivered yet.
+        """
+        self.ensure_one()
+        return self.order_line.filtered(
+            lambda line: line.qty_delivered_method == "manual"
+            and not line.qty_delivered
+        )
+
     def _create_invoices(self, grouped=False, final=False, date=None):
         for order in self:
             if not order.workflow_process_id.invoice_service_delivery:
                 continue
-            for line in order.order_line:
-                if line.qty_delivered_method == "manual" and not line.qty_delivered:
-                    line.write({"qty_delivered": line.product_uom_qty})
+            for line in order._get_service_lines_to_mark_as_delivered():
+                line.write({"qty_delivered": line.product_uom_qty})
         return super()._create_invoices(grouped=grouped, final=final, date=date)
 
     def write(self, vals):
